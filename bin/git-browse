@@ -1,131 +1,311 @@
 #!/usr/bin/env bash
-# WARN: JPC Forked from git-extas 7.3.0-1
-#
-# reset environment variables that could interfere with normal usage
-unset -v GREP_OPTIONS
-# put all utility functions here
+# Open a repository URL, or print it when invoked as git-url / with --print-url.
+set -euo pipefail
 
-# make a temporary file
-git_extra_mktemp() {
-    mktemp -t "$(basename "$0")".XXXXXXX
+command_name=${0##*/}
+print_url=false
+[[ $command_name != git-url ]] || print_url=true
+
+usage() {
+    cat <<'EOF'
+Usage: git browse [--print-url] [--fetch] [--remote NAME] [--] [PATH]
+       git url [--fetch] [--remote NAME] [--] [PATH]
+
+Open the repository homepage, or a file/directory permalink at HEAD.
+git url and --print-url print instead of opening a browser.
+PATH may be absolute or relative and determines the repository. With no PATH,
+use the caller's repository homepage (also supported in bare/unborn repos).
+An explicit . links to the current directory at HEAD, not the homepage.
+
+  --print-url    Print the URL instead of opening a browser.
+  --fetch        Refresh the selected remote's branch refs before checking.
+  --remote NAME  Override the branch's configured remote (fallback: origin).
+  -h, --help     Show this help.
+
+Warnings go to stderr; print mode writes only the URL to stdout. Uncommitted
+content and commits not known to be pushed still produce a best-effort URL.
+Homepage URLs do not need content or push checks. Success (including warnings)
+exits 0; invalid arguments exit 2; URL construction errors exit 1. Browser
+launch failures return the launcher's nonzero status.
+
+By default, no network requests are made. Pushed status uses cached remote
+branch refs, which may be stale; --fetch refreshes them. Server availability,
+permissions, and commits published only through tags are not verified.
+Requires Bash, Git, and standard Unix utilities (including readlink).
+Supports GitHub/enterprise, GitLab, and Bitbucket layouts, with scp-style SSH,
+ssh://, HTTP, and HTTPS remote URLs. Remote selection uses --remote NAME;
+the old positional remote/file/line syntax is no longer supported.
+EOF
 }
 
-git_extra_default_branch() {
-    local extras_default_branch init_default_branch
-    extras_default_branch=$(git config --get git-extras.default-branch)
-    init_default_branch=$(git config --get init.defaultBranch)
-    if [ -n "$extras_default_branch" ]; then
-        echo "$extras_default_branch"
-    elif [ -n "$init_default_branch" ]; then
-        echo "$init_default_branch"
+die() { printf '%s: %s\n' "$command_name" "$*" >&2; exit 1; }
+warn() { printf '%s: warning: %s\n' "$command_name" "$*" >&2; }
+usage_error() { printf '%s: %s\n' "$command_name" "$*" >&2; usage >&2; exit 2; }
+
+open_url() {
+    case "$OSTYPE" in
+        darwin*) open "$1" ;;
+        msys) start "$1" ;;
+        linux*)
+            if uname -a | grep -i -q Microsoft && command -v win-browser >/dev/null; then
+                win-browser "$1"
+            else
+                xdg-open "$1"
+            fi
+            ;;
+        *) xdg-open "$1" ;;
+    esac
+}
+
+# Work bytewise so UTF-8 is encoded as its underlying bytes, not codepoints.
+encode_path() {
+    local LC_ALL=C value=$1 result='' char hex i
+    for ((i = 0; i < ${#value}; i++)); do
+        char=${value:i:1}
+        case "$char" in
+            [a-zA-Z0-9.~_/-]) result+=$char ;;
+            *) printf -v hex '%%%02X' "'$char"; result+=$hex ;;
+        esac
+    done
+    printf '%s' "$result"
+}
+
+# Hash a symlink's stored target, not the file it points to. Preserve trailing
+# newlines in that target; regular files use Git's normal clean/EOL filters.
+worktree_blob() {
+    local target
+    if [[ -L $1 ]]; then
+        target=$(readlink "$1" && printf '.') || return 1
+        target=${target%.}
+        target=${target%$'\n'}
+        printf '%s' "$target" | git_repo hash-object --stdin
     else
-        echo "main"
-    fi
-}
-#
-# check whether current directory is inside a git repository
-#
-
-is_git_repo() {
-    git rev-parse --git-dir >/dev/null 2>&1
-    result=$?
-    if test $result != 0; then
-        >&2 echo 'Not a git repo!'
-        exit $result
+        git_repo hash-object --path="$2" -- "$1"
     fi
 }
 
-is_git_repo
+# Read the configured URL, not transport-only insteadOf rewrites. Never echo
+# the raw URL: it may contain credentials. Validate web repository paths.
+web_url() {
+    local raw=$1 rest authority host path
+    case "$raw" in
+        https://*|http://*|ssh://*)
+            rest=${raw#*://}
+            [[ $rest == */* ]] || return 1
+            authority=${rest%%/*}
+            path=${rest#*/}
+            host=${authority##*@}
+            if [[ $raw == ssh://* ]]; then host=${host%%:*}; fi
+            ;;
+        *)
+            if [[ $raw =~ ^([^/@:]+@)?([^/:]+):(.+)$ ]]; then
+                host=${BASH_REMATCH[2]}
+                path=${BASH_REMATCH[3]}
+            else
+                return 1
+            fi
+            ;;
+    esac
+    path=${path%/}
+    path=${path%.git}
+    [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$ ]] || return 1
+    case "$host" in
+        *gitlab*) [[ $path =~ ^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)+$ ]] || return 1 ;;
+        *) [[ $path =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || return 1 ;;
+    esac
+    case "/$path/" in */./*|*/../*) return 1 ;; esac
+    printf 'https://%s/%s' "$host" "$path"
+}
 
-remote=${1:-""}
-branch=""
-filename=${2:-""}
-line1=${3:-""}
-line2=${4:-""}
-
-# get remote name
-if [[ $remote == "" ]]; then
-    branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
-    remote=$(git config branch."${branch}".remote || echo "origin")
-fi
-
-if [[ $remote == "" ]]; then
-    echo "Remote not found"
-    exit 1
-fi
-
-remote_url=$(git remote get-url "$remote") || exit $?
-
-if [[ $remote_url = git@* ]]; then
-    url=$(echo "$remote_url" | sed -E -e 's/:/\//' -e 's/\.git$//' -e 's/.*@(.*)/http:\/\/\1/')
-elif [[ $remote_url = http* ]]; then
-    url=${remote_url%.git}
-fi
-
-# construct urls
-commit_hash=$(git rev-parse HEAD 2>/dev/null)
-commit_or_branch=${commit_hash:-${branch}}
-
-if [[ $remote_url =~ gitlab ]]; then
-    # construct gitlab urls
-    # https://gitlab.com/<user_or_group>/<repo>/-/blob/<commit_or_branch>/<filename>#L<line1>-<line2>
-    if [[ -n ${filename} ]]; then
-        url="${url}/-/blob/${commit_or_branch}/${filename}"
-        if [[ -n "${line1}" ]]; then
-            url="${url}#L${line1}"
-            if [[ -n "${line2}" ]]; then
-                url="${url}-${line2}"
+check_content() {
+    local head_blob head_type dirty=false comparison result disk_blob
+    local scope=${path:-.} record entry flag complete=false
+    local options=()
+    head_blob=$(git_repo rev-parse --verify "$head:$path" 2>/dev/null) || head_blob=''
+    head_type=$(git_repo cat-file -t "$head:$path" 2>/dev/null) || head_type=''
+    if [[ -z $head_blob || ( $kind == directory && $head_type != tree ) ]]; then
+        warn "$kind is absent from HEAD (untracked or newly added); this permalink will not resolve"
+    fi
+    for comparison in worktree index; do
+        options=()
+        [[ $comparison != index ]] || options+=(--cached)
+        if git_repo diff --quiet --no-ext-diff --no-textconv "${options[@]}" "$head" -- "$scope"; then
+            :
+        else
+            result=$?
+            if [[ $result == 1 ]]; then
+                dirty=true
+            else
+                warn "cannot compare $kind with HEAD; uncommitted status could not be verified"
             fi
         fi
-    fi
-elif [[ $remote_url =~ github ]]; then
-    # construct github urls
-    # https://github.com/<user_or_org>/<repo>/blob/<commit_or_branch>/<filename>#L<line1>-L<line2>
-    if [[ -n "${filename}" ]]; then
-        url="${url}/blob/${commit_or_branch}/${filename}"
-        if [[ -n "${line1}" ]]; then
-            url="${url}#L${line1}"
-            if [[ -n "${line2}" ]]; then
-                url="${url}-L${line2}"
+    done
+    # Diff can skip assume-unchanged/skip-worktree entries. Hash their content
+    # independently, without writing objects or following final symlinks.
+    if [[ $kind == file ]]; then
+        if [[ -n $head_blob ]]; then
+            if disk_blob=$(worktree_blob "$directory/$path" "$path"); then
+                [[ $disk_blob == "$head_blob" ]] || dirty=true
+            else
+                warn 'cannot read file content; uncommitted status could not be verified'
             fi
         fi
-    fi
-elif [[ $remote_url =~ bitbucket ]]; then
-    # construct bitbucket urls
-    # https://bitbucket.org/<user_or_org>/<repo>/src/<commit_or_branch>/<filename>#lines-<line1>:<line2>
-    if [[ -n ${filename} ]]; then
-        url=${url}/src/${commit_or_branch}/${filename}
-        if [[ -n "${line1}" ]]; then
-            url="${url}#lines-${line1}"
-            if [[ -n "${line2}" ]]; then
-                url="${url}:${line2}"
-            fi
-        fi
-    fi
-fi
-
-# open url
-case "$OSTYPE" in
-darwin*)
-    # MacOS
-    open "$url"
-    ;;
-msys)
-    # Git-Bash on Windows
-    start "$url"
-    ;;
-linux*)
-    # Handle WSL on Windows
-    # if uname -a | grep -i -q Microsoft && command -v powershell.exe; then
-    #     powershell.exe -NoProfile start "$url"
-    if uname -a | grep -i -q Microsoft && command -v win-browser >/dev/null; then
-        win-browser "$url"
     else
-        xdg-open "$url"
+        # -v tags tracked flags and untracked entries; NUL records preserve all
+        # path bytes. An empty success record exposes a failed producer command.
+        while IFS= read -r -d '' record; do
+            if [[ -z $record ]]; then complete=true; break; fi
+            flag=${record:0:1}
+            entry=${record:2}
+            if [[ $flag == '?' ]]; then dirty=true; continue; fi
+            head_type=$(git_repo cat-file -t "$head:$entry" 2>/dev/null) || head_type=''
+            # Gitlinks are commits, not blobs; never hash a submodule directory.
+            [[ $head_type == blob ]] || continue
+            if [[ ! -e $directory/$entry && ! -L $directory/$entry ]]; then
+                # Missing sparse-checkout entries are not content changes.
+                [[ $flag == S || $flag == s ]] || dirty=true
+                continue
+            fi
+            head_blob=$(git_repo rev-parse --verify "$head:$entry") || head_blob=''
+            if [[ ! -f $directory/$entry && ! -L $directory/$entry ]]; then
+                dirty=true
+            elif disk_blob=$(worktree_blob "$directory/$entry" "$entry"); then
+                [[ $disk_blob == "$head_blob" ]] || dirty=true
+            else
+                warn 'cannot read directory content; uncommitted status could not be verified'
+            fi
+        done < <(git_repo ls-files --cached --others --exclude-standard -v -z -- "$scope" && printf '\0')
+        $complete || warn 'cannot list directory content; uncommitted status could not be verified'
     fi
-    ;;
-*)
-    # fall back to xdg-open for BSDs, etc.
-    xdg-open "$url"
-    ;;
-esac
+    if $dirty; then
+        warn "$kind has uncommitted changes; permalink shows HEAD, not those changes"
+    fi
+}
+
+fetch=false
+remote=''
+explicit_remote=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --print-url) print_url=true; shift ;;
+        --fetch) fetch=true; shift ;;
+        --remote)
+            [[ $# -ge 2 && -n $2 && $2 != -* ]] || usage_error '--remote requires a remote name'
+            remote=$2; explicit_remote=true; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) usage_error 'unknown option (use -- before a path beginning with -)' ;;
+        *) break ;;
+    esac
+done
+[[ $# -le 1 ]] || usage_error 'expected at most one file or directory path'
+kind=homepage
+directory=.
+git_repo() { command git --literal-pathspecs -C "$directory" "$@"; }
+if [[ $# == 0 ]]; then
+    git_repo rev-parse --git-dir >/dev/null 2>&1 || die 'not inside a Git repository'
+else
+    [[ -n $1 ]] || usage_error 'path must not be empty'
+    file=$1
+    while [[ $file != / && $file == */ ]]; do file=${file%/}; done
+    name=''
+    if [[ -L $file || -f $file ]]; then
+        kind='file'
+        parent=.
+        [[ $file != */* ]] || parent=${file%/*}
+        [[ -n $parent ]] || parent=/
+        name=${file##*/}
+    elif [[ -d $file ]]; then
+        kind=directory
+        parent=$file
+    else
+        die 'path does not exist or is not a file or directory'
+    fi
+    # A sentinel prevents command substitution from trimming path newlines.
+    directory=$(cd -P -- "$parent" && pwd -P && printf '.') || die 'cannot resolve path directory'
+    directory=${directory%.}
+    directory=${directory%$'\n'}
+    [[ $(git_repo rev-parse --is-inside-work-tree 2>/dev/null) == true ]] ||
+        die 'path is not inside a Git worktree'
+    head=$(git_repo rev-parse --verify HEAD 2>/dev/null) || die 'repository has no HEAD commit'
+    prefix=$(git_repo rev-parse --show-prefix && printf '.') || die 'cannot determine repository-relative path'
+    prefix=${prefix%.}
+    prefix=${prefix%$'\n'}
+    if [[ $kind == directory ]]; then path=${prefix%/}; else path=$prefix$name; fi
+    # Subsequent pathspecs are worktree-root-relative, not parent-relative.
+    directory=$(git_repo rev-parse --show-toplevel && printf '.') || die 'cannot determine worktree root'
+    directory=${directory%.}
+    directory=${directory%$'\n'}
+fi
+
+if ! $explicit_remote; then
+    branch=$(git_repo symbolic-ref --quiet HEAD 2>/dev/null) || branch=''
+    branch=${branch#refs/heads/}
+    if [[ -n $branch ]]; then
+        remote=$(git_repo config --get "branch.$branch.remote") || remote=''
+    fi
+    if [[ -z $remote || $remote == . ]] ||
+        ! git_repo config --get "remote.$remote.url" >/dev/null; then
+        remote=origin
+    fi
+fi
+[[ -n $remote && $remote != -* && $remote != . ]] || die 'invalid remote name'
+git_repo check-ref-format "refs/remotes/$remote/check" >/dev/null 2>&1 || die 'invalid remote name'
+# Fetch uses the first URL, whereas config --get returns the last. NUL output
+# keeps each configured value intact, without expanding transport rewrites.
+IFS= read -r -d '' raw_url < <(git_repo config --null --get-all "remote.$remote.url") ||
+    die 'selected remote has no configured URL'
+base=$(web_url "$raw_url") || die 'remote URL is not a supported web repository URL'
+url=$base
+if [[ $kind != homepage ]]; then
+    host=${base#https://}
+    host=${host%%/*}
+    view=blob
+    [[ $kind != directory ]] || view=tree
+    case "$host" in
+        *gitlab*) url+="/-/$view/$head" ;;
+        *bitbucket*) url+="/src/$head" ;;
+        *) url+="/$view/$head" ;;
+    esac
+    [[ -z $path ]] || url+="/$(encode_path "$path")"
+fi
+
+if $fetch; then
+    if ! git_repo -c core.hooksPath=/dev/null fetch --quiet --prune --no-tags \
+        --no-recurse-submodules -- "$remote" "+refs/heads/*:refs/remotes/$remote/*" >/dev/null 2>&1; then
+        warn 'fetch failed; push verification uses any cached remote refs (check connectivity and authentication)'
+    fi
+fi
+
+check_published() {
+    local refs have_refs=false containing published=false ref symref
+    # Ignore symbolic refs: a redirected origin/HEAD is not push evidence.
+    refs=$(git_repo for-each-ref --format='%(refname) %(symref)' "refs/remotes/$remote/") ||
+        die 'cannot inspect cached remote refs'
+    while read -r ref symref; do
+        if [[ -n $ref && -z $symref ]]; then have_refs=true; break; fi
+    done <<<"$refs"
+    if ! $have_refs; then
+        warn 'cannot verify pushed status: no cached branch refs for selected remote; try --fetch'
+    else
+        containing=$(git_repo for-each-ref --contains="$head" --format='%(refname) %(symref)' \
+            "refs/remotes/$remote/") || die 'cannot check commit reachability'
+        while read -r ref symref; do
+            if [[ -n $ref && -z $symref ]]; then published=true; break; fi
+        done <<<"$containing"
+        if ! $published; then
+            warn 'HEAD is not known to be pushed to selected remote (cached refs); permalink may not resolve; push or try --fetch'
+        fi
+    fi
+}
+
+if [[ $kind != homepage ]]; then
+    check_content
+    check_published
+fi
+
+if $print_url; then
+    printf '%s\n' "$url"
+else
+    open_url "$url"
+fi
