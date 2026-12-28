@@ -25,11 +25,12 @@ success_url() {
     [[ $status == 0 ]] || fail "exit $status: $(cat "$TMP/err")"
     [[ $(cat "$TMP/out") == "https://github.example/owner/repo/blob/$head/$1" ]] ||
         fail "unexpected URL: $(cat "$TMP/out")"
-    [[ $(wc -l <"$TMP/out") == 1 ]] || fail 'stdout must contain exactly one line'
+    # BSD wc pads counts with spaces; compare numerically on macOS and GNU/Linux.
+    [[ $(wc -l <"$TMP/out") -eq 1 ]] || fail 'stdout must contain exactly one line'
 }
 exact_url() {
     [[ $status == 0 ]] || fail "exit $status: $(cat "$TMP/err")"
-    [[ $(cat "$TMP/out") == "$1" && $(wc -l <"$TMP/out") == 1 ]] ||
+    [[ $(cat "$TMP/out") == "$1" && $(wc -l <"$TMP/out") -eq 1 ]] ||
         fail "unexpected URL: $(cat "$TMP/out")"
 }
 error() {
@@ -193,6 +194,13 @@ test_newline_symlink_target() {
     git update-index --assume-unchanged link
     run_cli link; success_url link; empty "$TMP/err"
 }
+test_newline_symlink_target_change() {
+    ln -s $'target\n\n' link; commit_file link
+    git update-index --assume-unchanged link
+    run_cli link; success_url link; empty "$TMP/err"
+    rm link; ln -s $'target\n' link
+    run_cli link; success_url link; contains "$TMP/err" uncommitted
+}
 test_remote_override() {
     git remote add alternate git@github.example:owner/repo.git
     git update-ref refs/remotes/alternate/main "$head"
@@ -306,6 +314,13 @@ test_directory_symlink_hidden_change() {
     rm docs/link; ln -s new docs/link
     test_directory_url; contains "$TMP/err" uncommitted
 }
+test_directory_newline_symlink_target() {
+    ln -s $'target\n\n' docs/link; commit_file docs/link
+    git update-index --assume-unchanged docs/link
+    test_directory
+    rm docs/link; ln -s $'target\n' docs/link
+    test_directory_url; contains "$TMP/err" uncommitted
+}
 test_provider_urls() {
     local provider=$1 file_view=$2 dir_view=$3 namespace=${4:-owner}
     git config remote.origin.url "git@$provider.example:$namespace/repo.git"
@@ -359,13 +374,13 @@ cases=(clean absolute_outside relative_subdirectory unstaged staged index_differ
     remote_override missing_upstream_remote ssh scp http_credentials https_port linked_worktree
     not_repo missing_file directory missing_remote local_remote invalid_remote_url no_head usage help
     multiple_urls multiple_urls_fetch ambiguous_branch newline_directory newline_worktree_root
-    hidden_symlink_change skip_worktree_symlink newline_symlink_target
+    hidden_symlink_change skip_worktree_symlink newline_symlink_target newline_symlink_target_change
     homepage homepage_subdirectory homepage_dirty_unpushed homepage_no_refs homepage_bare homepage_unborn
     homepage_not_repo homepage_fetch homepage_fetch_failure explicit_root directory_absolute_outside
     directory_normalized directory_current directory_unstaged directory_staged directory_untracked
     directory_absent directory_unrelated_changes directory_assume_unchanged directory_skip_worktree
     directory_sparse_missing directory_deleted directory_special_file directory_ignored final_directory_symlink directory_encoding
-    directory_newline_root directory_unpushed directory_literal_pathspec directory_symlink_hidden_change
+    directory_newline_root directory_unpushed directory_literal_pathspec directory_symlink_hidden_change directory_newline_symlink_target
     gitlab gitlab_nested bitbucket provider_only_in_path invalid_gitlab_paths empty_path root_not_repo)
 # Optional case names make individual regression failures easy to reproduce.
 if [[ $# -gt 0 ]]; then cases=("$@"); fi

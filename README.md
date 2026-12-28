@@ -9,7 +9,7 @@ git-extras/
   install-hooks             # hooks → ~/.config/git/hooks (or dest)
   install-bin               # utilities → ~/.local/bin (or dest)
   install                   # stub pointing at the two above
-  bin/                      # PATH utilities (git-browse, git-colorize, git-url, lg)
+  bin/                      # PATH utilities (gh-auth-router, git-browse, git-colorize, git-url, lg)
   hooks/                    # user hooks (prepare-commit-msg, pre-push)
 ```
 
@@ -39,6 +39,7 @@ Passing an explicit destination copies files only; it does not change `core.hook
 
 ```bash
 ./bin/tests/test_install_bin.sh
+./bin/tests/test_gh_auth_router.sh
 ./bin/tests/test_git_url.sh
 ./bin/tests/test_git_browse.sh
 ./hooks/tests/test_install_hooks.sh
@@ -47,6 +48,7 @@ Passing an explicit destination copies files only; it does not change `core.hook
 
 ## Tools
 
+- **gh-auth-router** — Git HTTPS credential helper backed by `gh`, with `GH_CONFIG_DIR` work/self profiles and organization-prefix account routing. See [setup and usage](docs/gh-auth-router.md).
 - **lg** — wrap lazygit, caching git auth for the current repo (or recent lazygit projects) first. `--cache-only` skips launching lazygit.
 - **git browse** — open the repository homepage, or a file/directory permalink. Use `--print-url` to print instead. Supports GitHub/enterprise, GitLab, and Bitbucket; homepage mode also works in bare repos.
 - **git colorize** — run a git command (or filter a pipe) and color errors/warnings/success lines.

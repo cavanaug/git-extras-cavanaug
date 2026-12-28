@@ -35,9 +35,11 @@ AICOMMIT_REASONING_EFFORT=${AICOMMIT_REASONING_EFFORT:-high}
 
 TMPFILE=$(mktemp /tmp/commit-msg.XXXXXX)
 DIFF_FILE=$(mktemp /tmp/commit-diff.XXXXXX)
+INPUT_FILE=$(mktemp /tmp/commit-input.XXXXXX)
+ERROR_FILE=$(mktemp /tmp/commit-error.XXXXXX)
 
 cleanup() {
-    rm -f "$TMPFILE" "$DIFF_FILE"
+    rm -f "$TMPFILE" "$DIFF_FILE" "$INPUT_FILE" "$ERROR_FILE"
 }
 
 trap cleanup EXIT
@@ -72,10 +74,27 @@ if [[ "$AICOMMIT" == "true" && "$COMMIT_SOURCE" != "message" ]]; then
             echo
             echo "Please wait..."
             # ponytail: stdin avoids ARG_MAX; instructions live in llm template ai-commit
-            if ! llm "${LLM_ARGS[@]}" <"$DIFF_FILE" >"$TMPFILE"; then
-                echo "Error generating commit message with llm."
-                exit 1
-            fi
+            input_file=$DIFF_FILE
+            for limit in 65536 16384 4096 0; do
+                if llm "${LLM_ARGS[@]}" <"$input_file" >"$TMPFILE" 2>"$ERROR_FILE"; then
+                    cat "$ERROR_FILE" >&2
+                    break
+                fi
+                cat "$ERROR_FILE" >&2
+                if ! grep -Eqi 'context window|context length|maximum context|too many tokens' "$ERROR_FILE" || [[ "$limit" == 0 ]]; then
+                    echo "Error generating commit message with llm."
+                    exit 1
+                fi
+                echo "Context window exceeded; retrying with a staged diff excerpt (up to $limit bytes). Review the generated message carefully." >&2
+                {
+                    echo "The following staged diff is truncated and does not include all changes. Do not assume omitted changes are absent."
+                    echo
+                    head -c "$limit" "$DIFF_FILE"
+                    echo
+                    echo "[End of staged diff excerpt]"
+                } >"$INPUT_FILE"
+                input_file=$INPUT_FILE
+            done
             sed -e 's/^[^#]/# /g' <"$COMMIT_MSG_FILE" >>"$TMPFILE"
             cp "$TMPFILE" "$COMMIT_MSG_FILE"
         fi

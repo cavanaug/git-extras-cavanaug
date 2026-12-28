@@ -75,9 +75,10 @@ encode_path() {
 worktree_blob() {
     local target
     if [[ -L $1 ]]; then
-        target=$(readlink "$1" && printf '.') || return 1
+        # BSD and GNU readlink differ when the target already ends in a newline.
+        # Suppress their delimiter and retain every target byte with a sentinel.
+        target=$(readlink -n "$1" && printf '.') || return 1
         target=${target%.}
-        target=${target%$'\n'}
         printf '%s' "$target" | git_repo hash-object --stdin
     else
         git_repo hash-object --path="$2" -- "$1"

@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+
+# GitHub CLI multi-account credential helper.
+# Usage: gh-auth-router {git-credential [get|store|erase]|whoami [hostname]|token [hostname]}
+#
+# GH_CONFIG_DIR selects a gh profile. Within it, accounts named <base>_<suffix>
+# handle repository owners starting with <suffix>-; the active account is the
+# fallback. See docs/gh-auth-router.md for setup and work/self examples.
+#
+# Requires gh and a yq supporting `yq -r EXPR FILE` (e.g. mikefarah/yq v4).
+
+GH_HOSTS_FILE="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
+
+# Some yq variants print errors on stdout; only keep successful query output.
+_hosts_query() {
+    local out
+    out=$(yq -r "$1" "$GH_HOSTS_FILE" 2>/dev/null) || return 1
+    printf '%s\n' "$out"
+}
+
+_active_account() {
+    _hosts_query ".[\"$1\"].user // \"\""
+}
+
+_accounts_for_host() {
+    _hosts_query "(.[\"$1\"].users // {}) | keys | .[]"
+}
+
+_token_for_account() {
+    local host="$1" account="$2" token
+    token=$(_hosts_query ".[\"${host}\"].users[\"${account}\"].oauth_token // \"\"")
+    if [[ -n "$token" ]]; then
+        printf '%s\n' "$token"
+    else
+        # Modern gh logins normally store tokens in the OS credential store.
+        token=$(gh auth token --hostname "$host" --user "$account" 2>/dev/null) || return 1
+        printf '%s\n' "$token"
+    fi
+}
+
+# Return the name (never the value) of gh's applicable token environment variable.
+_environment_token() {
+    case "$1" in
+    github.com|*.ghe.com)
+        if [[ -n "${GH_TOKEN:-}" ]]; then
+            echo GH_TOKEN
+        elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+            echo GITHUB_TOKEN
+        fi
+        ;;
+    *)
+        if [[ -n "${GH_ENTERPRISE_TOKEN:-}" ]]; then
+            echo GH_ENTERPRISE_TOKEN
+        elif [[ -n "${GITHUB_ENTERPRISE_TOKEN:-}" ]]; then
+            echo GITHUB_ENTERPRISE_TOKEN
+        fi
+        ;;
+    esac
+}
+
+resolve_username() {
+    local host="$1" path="$2" active account suffix
+    local matched_account="" matched_suffix=""
+    active=$(_active_account "$host")
+
+    while IFS= read -r account; do
+        [[ -n "$account" ]] || continue
+        if [[ "$account" =~ _([^_]+)$ ]]; then
+            suffix="${BASH_REMATCH[1]}"
+            if [[ -n "$path" && "$path" == "$suffix"-* ]]; then
+                if [[ -n "$matched_suffix" ]]; then
+                    echo "warning: path '$path' matches multiple accounts for suffix '$suffix'; using '$matched_account'" >&2
+                else
+                    matched_account="$account"
+                    matched_suffix="$suffix"
+                fi
+            fi
+        fi
+    done < <(_accounts_for_host "$host")
+
+    printf '%s\n' "${matched_account:-$active}"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: gh-auth-router {git-credential [get|store|erase]|whoami [hostname]|token [hostname]}
+  git-credential        Git HTTPS credential helper (get is the default)
+  whoami                Show the account selected for remote.origin.url
+  whoami hostname       Show the default account for a host (no path routing)
+  token [hostname]      Print the selected token (hostname ignores the repo path)
+
+GH_CONFIG_DIR selects a gh profile; otherwise use XDG_CONFIG_HOME/gh or ~/.config/gh.
+See docs/gh-auth-router.md for work/self setup and suffix-based routing.
+EOF
+}
+
+case "${1:-}" in
+git-credential)
+    [[ $# -le 2 ]] || { usage >&2; exit 2; }
+    case "${2:-get}" in
+    store|erase) exit 0 ;; # gh owns token storage; Git must not change it.
+    get) ;;
+    *) usage >&2; exit 2 ;;
+    esac
+    input=$(cat)
+    host="" path="" protocol=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+        host) host="$value" ;;
+        path) path="$value" ;;
+        protocol) protocol="$value" ;;
+        esac
+    done <<<"$input"
+    [[ -z "$protocol" || "$protocol" == https ]] || exit 0
+    host="${host:-github.com}"
+    auth_host="$host"
+    [[ "$auth_host" != gist.github.com ]] || auth_host=github.com
+
+    # Match gh's environment-token precedence instead of returning a stored token.
+    if [[ -z "$(_environment_token "$auth_host")" ]]; then
+        username=$(resolve_username "$auth_host" "$path")
+        if [[ -n "$username" ]]; then
+            token=$(_token_for_account "$auth_host" "$username")
+            if [[ -n "$token" ]]; then
+                printf 'protocol=https\nhost=%s\nusername=%s\npassword=%s\nquit=true\n\n' "$host" "$username" "$token"
+                exit 0
+            fi
+        fi
+    fi
+
+    # Missing config, yq, account or token: let gh handle normal authentication.
+    printf '%s\n\n' "$input" | gh auth git-credential get
+    ;;
+
+whoami|token)
+    command="$1"
+    [[ $# -le 2 ]] || { usage >&2; exit 2; }
+    host="${2:-github.com}" path=""
+    if [[ -z "${2:-}" ]]; then
+        remote_url=$(git config --get remote.origin.url 2>/dev/null)
+        if [[ "$remote_url" =~ ^https://([^/]+)/(.+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            path="${BASH_REMATCH[2]}"
+        elif [[ "$remote_url" =~ ^git@([^:]+):(.+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            path="${BASH_REMATCH[2]}"
+        elif [[ "$remote_url" =~ ^ssh://git@([^/]+)/(.+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            path="${BASH_REMATCH[2]}"
+        fi
+    fi
+    auth_host="$host"
+    [[ "$auth_host" != gist.github.com ]] || auth_host=github.com
+    if [[ "$command" == token ]]; then
+        credentials=$(printf 'protocol=https\nhost=%s\npath=%s\n\n' "$host" "$path" | "$0" git-credential get) || exit $?
+        while IFS='=' read -r key value; do
+            if [[ "$key" == password && -n "$value" ]]; then
+                printf '%s\n' "$value"
+                exit 0
+            fi
+        done <<<"$credentials"
+        echo 'error: no token available' >&2
+        exit 1
+    fi
+    environment_token=$(_environment_token "$auth_host")
+    printf 'host=%s\n' "$host"
+    if [[ -n "$environment_token" ]]; then
+        printf 'username=from %s (overrides stored accounts)\n' "$environment_token"
+    else
+        username=$(resolve_username "$auth_host" "$path")
+        if [[ -z "$username" ]]; then
+            echo 'username=not authenticated'
+        elif [[ -n "$(_token_for_account "$auth_host" "$username")" ]]; then
+            printf 'username=%s\n' "$username"
+        else
+            printf 'username=%s (no valid token)\n' "$username"
+        fi
+    fi
+    ;;
+
+-h|--help)
+    usage
+    ;;
+*)
+    usage >&2
+    exit 2
+    ;;
+esac

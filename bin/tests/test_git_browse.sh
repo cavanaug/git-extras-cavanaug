@@ -63,7 +63,8 @@ opened() {
 printed() {
     success
     no_browser
-    [[ $(cat "$TMP/out") == "$1" && $(wc -l <"$TMP/out") == 1 ]] || fail 'unexpected printed URL'
+    # BSD wc pads counts with spaces; compare numerically on macOS and GNU/Linux.
+    [[ $(cat "$TMP/out") == "$1" && $(wc -l <"$TMP/out") -eq 1 ]] || fail 'unexpected printed URL'
 }
 
 test_print_file() { run_cli --print-url docs/file.md; printed "$file_url"; }
